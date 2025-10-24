@@ -1,4 +1,4 @@
-# Tucano-Intergravity
+# Rockblock9603_testcode
 
 RockBLOCK 9603 위성 통신 모듈을 위한 Python GUI 애플리케이션입니다.
 
@@ -22,8 +22,8 @@ RockBLOCK 9603 위성 통신 모듈을 위한 Python GUI 애플리케이션입�
 
 1. 저장소 클론:
 ```bash
-git clone https://github.com/yourusername/Tucano-Intergravity.git
-cd Tucano-Intergravity
+git clone https://github.com/Tucano_Intergravity/Rockblock9603_testcode.git
+cd Rockblock9603_testcode
 ```
 
 2. 의존성 설치:
@@ -112,4 +112,4 @@ python rockblock9603.py --port COM3 --csq-poll
 
 ## 📞 지원
 
-문제가 있거나 질문이 있으시면 [Issues](https://github.com/yourusername/Tucano-Intergravity/issues)를 통해 문의해주세요.
+문제가 있거나 질문이 있으시면 [Issues](https://github.com/Tucano_Intergravity/Rockblock9603_testcode/issues)를 통해 문의해주세요.
