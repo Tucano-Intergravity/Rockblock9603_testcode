@@ -18,6 +18,19 @@ class RockBLOCK9603:
         self.ser: Optional[serial.Serial] = None
         self.command_logger = None  # 명령어 로깅 콜백 함수
 
+    @staticmethod
+    def _format_bytes_for_log(data: bytes) -> str:
+        """바이트 데이터를 ASCII 문자열로 표시, ASCII가 아닌 경우만 hex로 표시"""
+        result = []
+        for byte in data:
+            # 출력 가능한 ASCII 문자 (32-126)는 그대로 표시
+            if 32 <= byte <= 126:
+                result.append(chr(byte))
+            else:
+                # ASCII가 아닌 경우 hex로 표시
+                result.append(f"\\x{byte:02X}")
+        return "".join(result)
+
     def open(self) -> None:
         if self.ser and self.ser.is_open:
             return
@@ -48,11 +61,11 @@ class RockBLOCK9603:
         # 입력 버퍼 클리어 (이전 응답 제거) - 선택적
         if clear_buffer:
             self.ser.reset_input_buffer()
+        # Ground Control 매뉴얼에 따르면 AT 명령어는 \r (CR)로 종료
         data = (line + "\r").encode("ascii")
-        # 명령어 로깅 (콜백이 설정되어 있으면) - 실제 전송 문자열 표시
+        # 명령어 로깅 (콜백이 설정되어 있으면) - 실제 전송 바이트를 ASCII/hex로 표시
         if self.command_logger:
-            # 원본 ASCII 문자열 표시 (\r은 표시하되 보기 좋게)
-            sent_string = line + "\\r"
+            sent_string = self._format_bytes_for_log(data)
             self.command_logger(f">>> {sent_string}")
         self.ser.write(data)
         # 명령 전송 후 짧은 지연 (모듈이 명령을 받을 시간)
@@ -110,10 +123,13 @@ class RockBLOCK9603:
             responses.append(line)
             if line.startswith("+CSQ:"):
                 try:
-                    # +CSQ: <rssi> 형식 파싱
+                    # Ground Control 문서: +CSQ: <rssi>,<ber> 형식
+                    # rssi는 신호 강도 (0-5), ber는 비트 오류율
                     parts = line.split(":")
                     if len(parts) >= 2:
-                        rssi_str = parts[1].strip()
+                        # 콤마로 분리하여 첫 번째 값(rssi)만 사용
+                        value_part = parts[1].strip()
+                        rssi_str = value_part.split(",")[0].strip()
                         rssi = int(rssi_str)
                     else:
                         raise RuntimeError(f"Invalid CSQ format: {line}")
@@ -136,44 +152,22 @@ class RockBLOCK9603:
         self._expect_ok()
 
     def write_payload_text(self, text: str, ready_timeout_s: float = 10.0, finalize_timeout_s: float = 20.0) -> None:
-        # Simpler path: use SBDWT for ASCII text payload
+        # Ground Control 매뉴얼: AT+SBDWT=데이터\r 형식 사용
+        # 예: AT+SBDWT=Hello World\r
         # For binary payload use SBDWB and checksum
-        self._write_line("AT+SBDWT")
-        # Wait for READY
-        # READY가 늦게 오는 경우가 있어 여유를 둔다
-        deadline = time.time() + max(ready_timeout_s, self.timeout_s)
-        got_ready = False
-        ready_responses = []
-        while time.time() < deadline:
-            line = self._read_line()
-            if not line:
-                continue
-            ready_responses.append(line)
-            if line == "READY":
-                got_ready = True
-                break
-            if line.startswith("ERROR"):
-                raise RuntimeError(f"SBDWT ERROR: {line} (응답: {ready_responses})")
-        if not got_ready:
-            raise TimeoutError(f"Timeout waiting for READY for SBDWT (받은 응답: {ready_responses})")
-        # Send payload then Ctrl+Z (ASCII 26)
+        command = f"AT+SBDWT={text}"
         if not self.ser:
             raise RuntimeError("Serial not open")
-        # READY 받은 후 약간의 지연
-        time.sleep(0.1)
-        # 메시지 데이터 전송 (버퍼 클리어하지 않음)
-        msg_bytes = text.encode("ascii", errors="ignore")
+        # 입력 버퍼 클리어
+        self.ser.reset_input_buffer()
+        # 명령어 전송 (매뉴얼 형식: AT+SBDWT=데이터\r)
+        command_bytes = (command + "\r").encode("ascii")
         if self.command_logger:
-            # 메시지 내용 표시 (전체 ASCII 문자열)
-            self.command_logger(f">>> [메시지 데이터] {text}")
-        self.ser.write(msg_bytes)
-        # Ctrl+Z 전송 (ASCII 26 = 0x1A = Hex 1A)
-        ctrl_z = bytes([26])
-        if self.command_logger:
-            self.command_logger(">>> [Ctrl+Z] (\\x1A)")
-        self.ser.write(ctrl_z)  # 26 = 0x1A = Ctrl+Z
-        # 모듈이 데이터를 처리할 시간을 줌
-        time.sleep(0.5)
+            sent_string = self._format_bytes_for_log(command_bytes)
+            self.command_logger(f">>> {sent_string}")
+        self.ser.write(command_bytes)
+        # 명령 전송 후 짧은 지연
+        time.sleep(0.05)
         # SBDWT 이후에는 결과코드(0~4)가 먼저 나오고 이어서 OK가 온다.
         # 장치/환경에 따라 지연될 수 있으니 충분히 기다린다.
         done_deadline = time.time() + max(finalize_timeout_s, 10.0)
