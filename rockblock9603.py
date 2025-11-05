@@ -16,11 +16,23 @@ class RockBLOCK9603:
         self.baudrate = baudrate
         self.timeout_s = timeout_s
         self.ser: Optional[serial.Serial] = None
+        self.command_logger = None  # 명령어 로깅 콜백 함수
 
     def open(self) -> None:
         if self.ser and self.ser.is_open:
             return
-        self.ser = serial.Serial(self.port, self.baudrate, timeout=self.timeout_s)
+        # 시리얼 포트 설정: readline()이 한 줄을 읽을 때까지 대기하도록 짧은 타임아웃 사용
+        # readline()은 \n이 올 때까지 또는 timeout까지 대기
+        self.ser = serial.Serial(
+            self.port, 
+            self.baudrate, 
+            timeout=1.0,  # readline() 타임아웃을 1초로 설정 (너무 길면 응답 지연)
+            write_timeout=5.0,
+            inter_byte_timeout=None
+        )
+        # 입력 버퍼 클리어
+        self.ser.reset_input_buffer()
+        self.ser.reset_output_buffer()
         # Per RockBLOCK guide, echo can be disabled for simpler parsing
         self._write_line("ATE0")
         self._expect_ok()
@@ -30,16 +42,30 @@ class RockBLOCK9603:
             self.ser.close()
             self.ser = None
 
-    def _write_line(self, line: str) -> None:
+    def _write_line(self, line: str, clear_buffer: bool = True) -> None:
         if not self.ser:
             raise RuntimeError("Serial not open")
+        # 입력 버퍼 클리어 (이전 응답 제거) - 선택적
+        if clear_buffer:
+            self.ser.reset_input_buffer()
         data = (line + "\r").encode("ascii")
+        # 명령어 로깅 (콜백이 설정되어 있으면) - 실제 전송 문자열 표시
+        if self.command_logger:
+            # 원본 ASCII 문자열 표시 (\r은 표시하되 보기 좋게)
+            sent_string = line + "\\r"
+            self.command_logger(f">>> {sent_string}")
         self.ser.write(data)
+        # 명령 전송 후 짧은 지연 (모듈이 명령을 받을 시간)
+        time.sleep(0.05)
 
     def _read_line(self) -> str:
         if not self.ser:
             raise RuntimeError("Serial not open")
+        # readline은 타임아웃까지 대기함 (시리얼 포트의 timeout 설정 사용)
         raw = self.ser.readline()
+        # 빈 바이트는 빈 문자열로 변환
+        if not raw:
+            return ""
         return raw.decode("ascii", errors="ignore").strip()
 
     def _expect_ok(self) -> None:
@@ -75,19 +101,33 @@ class RockBLOCK9603:
         self._write_line("AT+CSQ")
         rssi = -1
         deadline = time.time() + self.timeout_s
+        responses = []
         while time.time() < deadline:
             line = self._read_line()
             if not line:
+                time.sleep(0.1)
                 continue
+            responses.append(line)
             if line.startswith("+CSQ:"):
                 try:
-                    rssi = int(line.split(":")[1].strip())
-                except Exception as exc:
+                    # +CSQ: <rssi> 형식 파싱
+                    parts = line.split(":")
+                    if len(parts) >= 2:
+                        rssi_str = parts[1].strip()
+                        rssi = int(rssi_str)
+                    else:
+                        raise RuntimeError(f"Invalid CSQ format: {line}")
+                except (ValueError, IndexError) as exc:
                     raise RuntimeError(f"Failed to parse CSQ: {line}") from exc
             if line == "OK":
                 break
             if line.startswith("ERROR"):
-                raise RuntimeError(f"CSQ ERROR: {line}")
+                raise RuntimeError(f"CSQ ERROR: {line} (응답: {responses})")
+        # 타임아웃되었는데 RSSI를 받지 못한 경우
+        if rssi == -1 and responses:
+            raise RuntimeError(f"CSQ 응답 파싱 실패: RSSI를 찾을 수 없음 (응답: {responses})")
+        elif rssi == -1:
+            raise RuntimeError(f"CSQ 타임아웃: 응답 없음 (타임아웃: {self.timeout_s}초)")
         return rssi
 
     def clear_buffers(self) -> None:
@@ -103,40 +143,74 @@ class RockBLOCK9603:
         # READY가 늦게 오는 경우가 있어 여유를 둔다
         deadline = time.time() + max(ready_timeout_s, self.timeout_s)
         got_ready = False
+        ready_responses = []
         while time.time() < deadline:
             line = self._read_line()
             if not line:
                 continue
+            ready_responses.append(line)
             if line == "READY":
                 got_ready = True
                 break
             if line.startswith("ERROR"):
-                raise RuntimeError(f"SBDWT ERROR: {line}")
+                raise RuntimeError(f"SBDWT ERROR: {line} (응답: {ready_responses})")
         if not got_ready:
-            raise TimeoutError("Timeout waiting for READY for SBDWT")
+            raise TimeoutError(f"Timeout waiting for READY for SBDWT (받은 응답: {ready_responses})")
         # Send payload then Ctrl+Z (ASCII 26)
         if not self.ser:
             raise RuntimeError("Serial not open")
-        self.ser.write(text.encode("ascii", errors="ignore"))
-        self.ser.write(bytes([26]))
+        # READY 받은 후 약간의 지연
+        time.sleep(0.1)
+        # 메시지 데이터 전송 (버퍼 클리어하지 않음)
+        msg_bytes = text.encode("ascii", errors="ignore")
+        if self.command_logger:
+            # 메시지 내용 표시 (전체 ASCII 문자열)
+            self.command_logger(f">>> [메시지 데이터] {text}")
+        self.ser.write(msg_bytes)
+        # Ctrl+Z 전송 (ASCII 26 = 0x1A = Hex 1A)
+        ctrl_z = bytes([26])
+        if self.command_logger:
+            self.command_logger(">>> [Ctrl+Z] (\\x1A)")
+        self.ser.write(ctrl_z)  # 26 = 0x1A = Ctrl+Z
+        # 모듈이 데이터를 처리할 시간을 줌
+        time.sleep(0.5)
         # SBDWT 이후에는 결과코드(0~4)가 먼저 나오고 이어서 OK가 온다.
         # 장치/환경에 따라 지연될 수 있으니 충분히 기다린다.
         done_deadline = time.time() + max(finalize_timeout_s, 10.0)
         saw_ok = False
+        result_code = None
+        finalize_responses = []
         while time.time() < done_deadline:
             line = self._read_line()
             if not line:
+                # 짧은 지연 후 다시 시도
+                time.sleep(0.1)
                 continue
+            finalize_responses.append(line)
             if line == "OK":
                 saw_ok = True
                 break
-            # 결과 코드 0(성공)~4(오류) 등은 OK 전에 올 수 있다. 여기서는 OK만 최종 확인한다.
+            # 결과 코드 0(성공)~4(오류) 등은 OK 전에 올 수 있다.
             if line in {"0", "1", "2", "3", "4"}:
+                result_code = int(line)
+                # 결과 코드 1~4는 오류 코드이므로 즉시 확인
+                if result_code == 1:
+                    raise RuntimeError(f"SBDWT 오류: 메시지 길이 초과 (최대 340바이트) (응답: {finalize_responses})")
+                elif result_code == 2:
+                    raise RuntimeError(f"SBDWT 오류: 메시지 형식 오류 (응답: {finalize_responses})")
+                elif result_code == 3:
+                    raise RuntimeError(f"SBDWT 오류: 체크섬 오류 (응답: {finalize_responses})")
+                elif result_code == 4:
+                    raise RuntimeError(f"SBDWT 오류: 기타 오류 (응답: {finalize_responses})")
+                # 코드 0은 성공이므로 OK를 기다림
                 continue
             if line.startswith("ERROR"):
-                raise RuntimeError(f"SBDWT ERROR: {line}")
+                raise RuntimeError(f"SBDWT ERROR: {line} (응답: {finalize_responses})")
         if not saw_ok:
-            raise TimeoutError("Timeout waiting for OK after SBDWT")
+            if result_code is not None:
+                raise TimeoutError(f"Timeout waiting for OK after SBDWT (결과 코드: {result_code}, 받은 응답: {finalize_responses}, 타임아웃: {finalize_timeout_s}초)")
+            else:
+                raise TimeoutError(f"Timeout waiting for OK after SBDWT (받은 응답: {finalize_responses}, 타임아웃: {finalize_timeout_s}초)")
 
     def initiate_session(self, max_wait_s: float = 60.0) -> Tuple[int, int]:
         # Start an SBD session (mobile originated and check mobile terminated)
@@ -313,6 +387,8 @@ class RockBLOCK9603GUI:
             timeout = float(self.timeout_var.get())
             
             self.modem = RockBLOCK9603(port, baudrate=baudrate, timeout_s=timeout)
+            # 명령어 로깅 콜백 설정
+            self.modem.command_logger = lambda cmd: self.append_response(cmd)
             self.modem.open()
             self.is_connected = True
             
@@ -444,16 +520,29 @@ class RockBLOCK9603GUI:
             self.monitor_thread.join(timeout=1)
         self.append_response("신호 모니터링 중지됨")
         
+    def _get_mo_status_message(self, mo_status: int) -> str:
+        """MO status 코드를 의미있는 메시지로 변환"""
+        status_map = {
+            0: "성공적으로 전송됨",
+            1: "성공적으로 전송됨 (MT 메시지 수신 대기 중)",
+            2: "성공적으로 전송됨 (MT 메시지 큐에 있음)",
+            32: "네트워크 오류 (타임아웃)",
+            33: "네트워크 오류 (잘못된 응답)",
+            34: "네트워크 오류 (잘못된 시퀀스)",
+            35: "네트워크 오류 (무효한 CID)",
+        }
+        return status_map.get(mo_status, f"알 수 없는 상태 코드: {mo_status}")
+    
     def _monitor_signal(self):
         """신호 모니터링 스레드"""
         while self.monitoring:
             try:
                 rssi = self.modem.get_signal()
                 now = time.strftime("%H:%M:%S")
-                self.root.after(0, lambda: self.signal_var.set(f"RSSI: {rssi}"))
-                self.root.after(0, lambda: self.append_response(f"[{now}] RSSI: {rssi}"))
+                self.root.after(0, lambda r=rssi: self.signal_var.set(f"RSSI: {r}"))
+                self.root.after(0, lambda t=now, r=rssi: self.append_response(f"[{t}] RSSI: {r}"))
             except Exception as e:
-                self.root.after(0, lambda: self.append_response(f"모니터링 오류: {e}"))
+                self.root.after(0, lambda err=e: self.append_response(f"모니터링 오류: {err}"))
             time.sleep(2)
             
     def send_message(self):
@@ -470,36 +559,106 @@ class RockBLOCK9603GUI:
         # 별도 스레드에서 메시지 전송
         def send_thread():
             try:
-                self.root.after(0, lambda: self.append_response(f"메시지 전송 시작: {message}"))
+                self.root.after(0, lambda msg=message: self.append_response(f"메시지 전송 시작: {msg}"))
                 
-                # 신호 품질 확인
-                rssi = self.modem.get_signal()
-                self.root.after(0, lambda: self.append_response(f"현재 신호 품질: RSSI = {rssi}"))
+                # 신호 품질 확인 (전송 전) - 재시도 로직 포함
+                rssi = -1
+                max_retries = 3
+                for retry in range(max_retries):
+                    try:
+                        rssi = self.modem.get_signal()
+                        self.root.after(0, lambda r=rssi, attempt=retry+1: self.append_response(f"전송 전 신호 품질: RSSI = {r} (시도 {attempt}/{max_retries})"))
+                        break
+                    except Exception as e:
+                        if retry < max_retries - 1:
+                            self.root.after(0, lambda err=e, attempt=retry+1: self.append_response(f"⚠️ 신호 품질 확인 실패 (시도 {attempt}/{max_retries}): {err}"))
+                            self.root.after(0, lambda: self.append_response("   → 재시도 중..."))
+                            time.sleep(0.5)
+                        else:
+                            self.root.after(0, lambda err=e: self.append_response(f"⚠️ 신호 품질 확인 최종 실패: {err}"))
+                            self.root.after(0, lambda: self.append_response("   → 계속 진행하지만 실패 가능성이 높습니다"))
                 
-                if rssi < 2:
-                    self.root.after(0, lambda: self.append_response("경고: 신호 품질이 낮습니다 (RSSI < 2)"))
+                if rssi >= 0:
+                    if rssi < 2:
+                        self.root.after(0, lambda: self.append_response("⚠️ 경고: 신호 품질이 낮습니다 (RSSI < 2)"))
+                        self.root.after(0, lambda: self.append_response("   → 전송 실패 가능성이 높습니다. 야외에서 시도하세요."))
+                    elif rssi >= 2:
+                        self.root.after(0, lambda: self.append_response(f"✅ 신호 품질 양호 (RSSI >= 2)"))
                 
                 # 버퍼 클리어
-                self.modem.clear_buffers()
-                self.root.after(0, lambda: self.append_response("버퍼 클리어 완료"))
+                try:
+                    self.modem.clear_buffers()
+                    self.root.after(0, lambda: self.append_response("버퍼 클리어 완료"))
+                except Exception as e:
+                    self.root.after(0, lambda err=e: self.append_response(f"⚠️ 버퍼 클리어 실패: {err}"))
+                    # 버퍼 클리어 실패해도 계속 진행
                 
-                # 메시지 전송
-                self.modem.write_payload_text(message)
-                self.root.after(0, lambda: self.append_response("메시지 전송 완료"))
+                # 메시지 전송 (타임아웃을 더 길게 설정)
+                try:
+                    self.root.after(0, lambda: self.append_response("메시지 작성 중..."))
+                    self.root.after(0, lambda: self.append_response("  → AT+SBDWT 명령 전송 중..."))
+                    # write_payload_text는 내부적으로 READY를 기다리고 메시지를 전송함
+                    self.modem.write_payload_text(message, ready_timeout_s=30.0, finalize_timeout_s=30.0)
+                    self.root.after(0, lambda: self.append_response("  → READY 수신 완료, 메시지 데이터 전송 완료"))
+                    self.root.after(0, lambda: self.append_response("  → OK 응답 대기 중..."))
+                    self.root.after(0, lambda: self.append_response("메시지 작성 완료 (OK 수신)"))
+                except RuntimeError as e:
+                    error_msg = str(e)
+                    self.root.after(0, lambda err=error_msg: self.append_response(f"❌ 메시지 작성 오류: {err}"))
+                    if "메시지 길이 초과" in error_msg:
+                        self.root.after(0, lambda: self.append_response("💡 해결 방법: 메시지를 340바이트 이하로 줄이세요"))
+                    elif "메시지 형식 오류" in error_msg:
+                        self.root.after(0, lambda: self.append_response("💡 해결 방법: 메시지 형식을 확인하세요"))
+                    raise
+                except TimeoutError as e:
+                    error_msg = str(e)
+                    self.root.after(0, lambda err=error_msg: self.append_response(f"❌ 메시지 작성 타임아웃: {err}"))
+                    self.root.after(0, lambda: self.append_response("💡 가능한 원인:"))
+                    self.root.after(0, lambda: self.append_response("  1. 모듈이 응답하지 않음 (재연결 필요)"))
+                    self.root.after(0, lambda: self.append_response("  2. 시리얼 통신 버퍼 문제"))
+                    self.root.after(0, lambda: self.append_response("  3. 모듈이 다른 작업 중"))
+                    raise
+                except Exception as e:
+                    self.root.after(0, lambda err=e: self.append_response(f"메시지 작성 단계 오류: {err}"))
+                    raise
                 
-                # 세션 시작
-                mo, mt = self.modem.initiate_session()
-                self.root.after(0, lambda: self.append_response(f"세션 결과 - MO: {mo}, MT: {mt}"))
+                # 세션 시작 (타임아웃을 더 길게 설정)
+                try:
+                    self.root.after(0, lambda: self.append_response("세션 시작 중... (최대 120초 대기)"))
+                    mo, mt = self.modem.initiate_session(max_wait_s=120.0)
+                    
+                    # MO status 코드 분석
+                    mo_status_msg = self._get_mo_status_message(mo)
+                    self.root.after(0, lambda mo_val=mo, mt_val=mt, msg=mo_status_msg: self.append_response(f"세션 결과 - MO: {mo_val} ({msg}), MT: {mt_val}"))
+                    
+                    # 전송 실패 확인
+                    if mo >= 32:
+                        error_msg = f"전송 실패! 오류 코드: {mo} - {mo_status_msg}"
+                        self.root.after(0, lambda m=error_msg: self.append_response(f"❌ {m}"))
+                        self.root.after(0, lambda: self.append_response("💡 해결 방법:"))
+                        self.root.after(0, lambda: self.append_response("  1. 신호 품질(RSSI) 확인 (2 이상 권장)"))
+                        self.root.after(0, lambda: self.append_response("  2. 야외에서 시도 (실내에서는 신호 약함)"))
+                        self.root.after(0, lambda: self.append_response("  3. 전원 공급 상태 확인"))
+                        self.root.after(0, lambda: self.append_response("  4. 20초 후 재시도"))
+                        raise RuntimeError(error_msg)
+                    elif mo in [0, 1, 2]:
+                        self.root.after(0, lambda: self.append_response(f"✅ 전송 성공! (MO 상태: {mo})"))
+                    else:
+                        self.root.after(0, lambda: self.append_response(f"⚠️ 알 수 없는 상태 코드: {mo}"))
+                        
+                except Exception as e:
+                    self.root.after(0, lambda err=e: self.append_response(f"세션 시작 단계 오류: {err}"))
+                    raise
                 
                 # 수신 메시지 확인
                 mt_text = self.modem.read_mt_message_text()
                 if mt_text:
-                    self.root.after(0, lambda: self.append_response(f"수신 메시지: {mt_text}"))
+                    self.root.after(0, lambda txt=mt_text: self.append_response(f"수신 메시지: {txt}"))
                 else:
                     self.root.after(0, lambda: self.append_response("수신 메시지 없음"))
                     
             except Exception as e:
-                self.root.after(0, lambda: self.append_response(f"메시지 전송 오류: {e}"))
+                self.root.after(0, lambda err=e: self.append_response(f"메시지 전송 오류: {err}"))
                 
         threading.Thread(target=send_thread, daemon=True).start()
         
